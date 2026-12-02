@@ -10,7 +10,9 @@
 //! the unit restarts. The other vehicles are served the whole time.
 //!
 //! [n] swaps in a small map of every vehicle that has a GPS position, and
-//! [i] fetches one satellite snapshot framing them all to draw under it.
+//! [i] fetches one satellite snapshot framing them all to draw under it;
+//! [p] exports every vehicle's flown path on one satellite image + KML
+//! ([t] shows those paths on the map).
 //! The start-up `--kml` / `kml` overlay is drawn there too, and handed to
 //! every vehicle opened with ENTER.
 //!
@@ -302,6 +304,10 @@ struct FleetSat {
     started_at: f64,
     image: Option<Arc<crate::satellite::SatImage>>,
     error: String,
+    /// [p]: what the running job is ("satellite" / "path export"), and the
+    /// last export's files.
+    what: &'static str,
+    saved: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +330,8 @@ struct Fleet<'a> {
     map_zoom: f64,
     sat: Arc<Mutex<FleetSat>>,
     sat_hidden: bool,
+    /// [t]: each vehicle's flown path on the map, in its export colour.
+    trails: bool,
     /// The KML / .plan overlay (`settings.kml_path` or `:kml`), if loaded;
     /// copied into every vehicle's state for the uploads and queues.
     kml: Option<crate::geo::Kml>,
@@ -674,6 +682,8 @@ impl Fleet<'_> {
             sat.active = true;
             sat.started_at = now();
             sat.error.clear();
+            sat.what = "satellite";
+            sat.saved.clear();
         }
         self.sat_hidden = false;
         let points: Vec<(f64, f64)> = points.into_iter().chain(overlay).collect();
@@ -684,6 +694,60 @@ impl Fleet<'_> {
             sat.active = false;
             match result {
                 Ok((_, img)) => sat.image = Some(Arc::new(img)),
+                Err(e) => sat.error = e,
+            }
+        });
+    }
+
+    /// [p]: every vehicle's recorded GPS path on one satellite image + KML,
+    /// one colour per vehicle (the colours [n] draws the trails in).
+    fn export_paths(&mut self) {
+        let tracks: Vec<crate::pathexport::PathTrack> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((i, s.unit.as_ref()?)))
+            .filter_map(|(i, u)| {
+                let st = state::lock(&u.shared);
+                if st.global_track.is_empty() {
+                    return None;
+                }
+                let id = if st.target_system != 0 { st.target_system as usize } else { i + 1 };
+                Some(crate::pathexport::PathTrack {
+                    label: format!("UAV {id}"),
+                    points: st.global_track.iter().copied().collect(),
+                    home: st.home_set.then_some((st.home_lat, st.home_lon)),
+                    color: crate::pathexport::color(i),
+                })
+            })
+            .collect();
+        if tracks.is_empty() {
+            self.note = "path export: no vehicle has a recorded GPS path yet".into();
+            return;
+        }
+        {
+            let mut sat = self.sat.lock().unwrap_or_else(|e| e.into_inner());
+            if sat.active {
+                self.note = "path export: a satellite download is already running".into();
+                return;
+            }
+            sat.active = true;
+            sat.started_at = now();
+            sat.error.clear();
+            sat.what = "path export";
+        }
+        self.sat_hidden = false;
+        self.note = format!("path export: {} vehicle(s)...", tracks.len());
+        let (job, map_dir, kml) = (self.sat.clone(), self.settings.map_dir.clone(), self.kml.clone());
+        std::thread::spawn(move || {
+            let result = crate::pathexport::export(&tracks, kml.as_ref(), &map_dir, "px4_fleet_path");
+            let mut sat = job.lock().unwrap_or_else(|e| e.into_inner());
+            sat.active = false;
+            match result {
+                Ok(e) => {
+                    sat.image = Some(Arc::new(e.image));
+                    sat.saved = format!("{} + .kml", e.png);
+                }
                 Err(e) => sat.error = e,
             }
         });
@@ -1227,6 +1291,7 @@ pub fn run(terminal: &mut DefaultTerminal, settings: &Settings, ports: &[u16], c
         map_zoom: 1.0,
         sat: Arc::default(),
         sat_hidden: false,
+        trails: true,
         kml: None,
         plan: None,
         kml_path: None,
@@ -1330,6 +1395,8 @@ pub fn run(terminal: &mut DefaultTerminal, settings: &Settings, ports: &[u16], c
                 fleet.pane = Pane::Ros;
             }
             KeyCode::Char('i') => fleet.fetch_satellite(),
+            KeyCode::Char('p') => fleet.export_paths(),
+            KeyCode::Char('t') => fleet.trails = !fleet.trails,
             KeyCode::Char('I') => fleet.sat_hidden = !fleet.sat_hidden,
             KeyCode::Char('+' | '=') => fleet.map_zoom = (fleet.map_zoom * 1.5).min(500.0),
             KeyCode::Char('-') => fleet.map_zoom = (fleet.map_zoom / 1.5).max(0.05),
@@ -1392,6 +1459,8 @@ struct RowData {
     yaw: f64,
     pos: Option<(f64, f64)>,
     home: Option<(f64, f64)>,
+    /// The GPS track, thinned for the map's trail.
+    track: Vec<(f64, f64)>,
 }
 
 fn row_data(st: &State, sys: &crate::host::SystemStats, settings: &Settings) -> RowData {
@@ -1420,6 +1489,11 @@ fn row_data(st: &State, sys: &crate::host::SystemStats, settings: &Settings) -> 
         yaw: st.yaw,
         pos: st.global_pos_valid.then_some((st.global_lat, st.global_lon)),
         home: st.home_set.then_some((st.home_lat, st.home_lon)),
+        track: {
+            // At most ~FLEET_MAP_TRAIL_POINTS for drawing (the export takes all).
+            let step = st.global_track.len().div_ceil(FLEET_MAP_TRAIL_POINTS).max(1);
+            st.global_track.iter().step_by(step).chain(st.global_track.back()).map(|p| (p.lat, p.lon)).collect()
+        },
     }
 }
 
@@ -1449,7 +1523,17 @@ fn map_widget<'a>(fleet: &Fleet, data: &[Option<RowData>], area: ratatui::layout
             if i == selected {
                 style = style.add_modifier(Modifier::REVERSED);
             }
-            Some(crate::ui::map::FleetPin { lat, lon, yaw: d.yaw, label: char::from_digit(id % 36, 36).unwrap_or('?'), style, home: d.home })
+            let [r, g, b] = crate::pathexport::color(i);
+            Some(crate::ui::map::FleetPin {
+                lat,
+                lon,
+                yaw: d.yaw,
+                label: char::from_digit(id % 36, 36).unwrap_or('?'),
+                style,
+                home: d.home,
+                trail: if fleet.trails { d.track.clone() } else { Vec::new() },
+                trail_color: Color::Rgb(r, g, b),
+            })
         })
         .collect();
     let sat = fleet.sat.lock().unwrap_or_else(|e| e.into_inner());
@@ -1459,9 +1543,11 @@ fn map_widget<'a>(fleet: &Fleet, data: &[Option<RowData>], area: ratatui::layout
     crate::kitty::want(map_image.and_then(|m| m.placement(area.x + 1, area.y + 1, 0, h)));
     let lines = if pins.is_empty() { vec![Line::styled(" no vehicle has a GPS position yet", dim)] } else { lines };
     let sat_note = if sat.active {
-        format!("satellite {:.0}s... ", now() - sat.started_at)
+        format!("{} {:.0}s... ", sat.what, now() - sat.started_at)
     } else if !sat.error.is_empty() {
-        format!("satellite failed: {} ", sat.error)
+        format!("{} failed: {} ", sat.what, sat.error)
+    } else if !sat.saved.is_empty() {
+        format!("path saved: {} ", sat.saved)
     } else if sat.image.is_some() && fleet.sat_hidden {
         "satellite hidden ".into()
     } else {
@@ -1473,7 +1559,7 @@ fn map_widget<'a>(fleet: &Fleet, data: &[Option<RowData>], area: ratatui::layout
             .border_type(BorderType::Rounded)
             .border_style(dim)
             .title(title)
-            .title_bottom(Line::styled(" [+]/[-] zoom [0] fit · [i] satellite [I] hide · [n] close ", dim)),
+            .title_bottom(Line::styled(" [+]/[-] zoom [0] fit · [i] satellite [I] hide · [t] trails · [p] export paths · [n] close ", dim)),
     )
 }
 

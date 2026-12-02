@@ -398,17 +398,21 @@ impl App {
 
         {
             let mut st = state::lock(&shared);
-            // Like the Python version, only the --param-defaults file (the
-            // firmware actually flashed) defines "changed from default"; the
-            // bundled metadata may be from a different PX4 release.
-            if let Some(path) = &settings.param_defaults_file {
-                if meta.source == *path {
-                    st.parameter_defaults = meta.defaults();
-                    let n = st.parameter_defaults.len();
-                    st.info(format!("Loaded {n} parameter defaults from {path}"));
-                } else {
-                    st.warn(format!("Could not read parameter defaults file: {path} - using bundled metadata"));
-                }
+            // "Changed from default" uses the --param-defaults file (the
+            // firmware actually flashed) when given, else the bundled
+            // metadata's defaults, which may be from another PX4 release.
+            st.parameter_defaults = meta.defaults();
+            let n = st.parameter_defaults.len();
+            match &settings.param_defaults_file {
+                Some(path) if meta.source == *path => st.info(format!("Loaded {n} parameter defaults from {path}")),
+                Some(path) => st.warn(format!(
+                    "Could not read parameter defaults file: {path} - using bundled PX4 {} defaults",
+                    meta.version
+                )),
+                None => st.info(format!(
+                    "Parameter defaults: bundled PX4 {} ({n}); --param-defaults FILE to match your firmware",
+                    meta.version
+                )),
             }
             match (&settings.replay, &settings.tlog_dir) {
                 (Some((path, speed)), _) => st.info(format!("REPLAY of {path} at {speed}x - nothing is sent (:replay pause|resume|speed X)")),

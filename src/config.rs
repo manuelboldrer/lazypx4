@@ -347,6 +347,9 @@ pub const LOG_CHUNK_RETRIES: u32 = 5;
 
 pub const POSITION_TRAIL_MIN_SPACING_M: f64 = 0.2;
 pub const POSITION_TRAIL_MAXLEN: usize = 1000;
+/// The GPS track kept for the [p] path export (~20 km at 1 m spacing).
+pub const GLOBAL_TRACK_MIN_SPACING_M: f64 = 1.0;
+pub const GLOBAL_TRACK_MAXLEN: usize = 20000;
 
 // ---------------------------------------------------------------------------
 // Estimation / sensor stream setup
@@ -627,6 +630,12 @@ pub const MAP_IMAGE_SIZE: u32 = 1024;
 pub const MAP_IMAGE_MIN_SPAN_M: f64 = 120.0;
 pub const MAP_IMAGE_PAD: f64 = 1.8;
 pub const MAP_DOWNLOAD_TIMEOUT_S: u64 = 25;
+/// The [p] path export: a bigger image (long paths), and a time gap that
+/// splits the track into separate segments (reconnect, GPS dropout).
+pub const PATH_IMAGE_SIZE: u32 = 2048;
+pub const PATH_TRACK_GAP_S: f64 = 30.0;
+/// Track points per vehicle drawn as the fleet map's trail.
+pub const FLEET_MAP_TRAIL_POINTS: usize = 1500;
 
 
 pub const WIFI_SIGNAL_GOOD: f64 = 60.0;

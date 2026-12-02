@@ -129,6 +129,15 @@ impl MapView {
 }
 
 /// One waypoint-queue / coverage target.
+/// One GPS track sample: unix time, degrees, metres AMSL.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackPoint {
+    pub t: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Target {
     pub lat: f64,
@@ -232,6 +241,9 @@ pub struct State {
     pub local_pos_valid: bool,
     pub last_local_pos: f64,
     pub position_trail: VecDeque<(f64, f64)>,
+    /// The flown GPS path ([p] path export): independent of the map trail
+    /// (so [c] doesn't clear it), timestamped, AMSL altitude.
+    pub global_track: VecDeque<TrackPoint>,
 
     pub global_lat: f64,
     pub global_lon: f64,
@@ -673,6 +685,25 @@ impl State {
         let mut logs: Vec<&FlightLogEntry> = self.flight_logs.values().collect();
         logs.sort_by_key(|e| std::cmp::Reverse((e.time_utc, e.id)));
         logs
+    }
+
+    pub fn track_push(&mut self, lat: f64, lon: f64, alt: f64) {
+        if !lat.is_finite() || !lon.is_finite() || (lat == 0.0 && lon == 0.0) {
+            return;
+        }
+        let far_enough = match self.global_track.back() {
+            None => true,
+            Some(p) => {
+                crate::geo::distance_m(p.lat, p.lon, lat, lon) >= GLOBAL_TRACK_MIN_SPACING_M
+                    || (p.alt - alt).abs() >= GLOBAL_TRACK_MIN_SPACING_M
+            }
+        };
+        if far_enough {
+            if self.global_track.len() >= GLOBAL_TRACK_MAXLEN {
+                self.global_track.pop_front();
+            }
+            self.global_track.push_back(TrackPoint { t: now(), lat, lon, alt });
+        }
     }
 
     pub fn trail_push(&mut self, x: f64, y: f64) {

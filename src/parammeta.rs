@@ -34,6 +34,8 @@ pub struct Entry {
 pub struct ParamMeta {
     entries: HashMap<String, Entry>,
     pub source: String,
+    /// PX4 release the metadata was generated from, when the file says.
+    pub version: String,
 }
 
 fn num(v: Option<&Value>) -> Option<f64> {
@@ -144,7 +146,8 @@ impl ParamMeta {
         } else {
             return None;
         }
-        Some(ParamMeta { entries, source: String::new() })
+        let version = data.get("px4").and_then(Value::as_str).unwrap_or_default().to_string();
+        Some(ParamMeta { entries, source: String::new(), version })
     }
 
     pub fn get(&self, name: &str) -> Option<&Entry> {

@@ -199,6 +199,8 @@ pub fn parameters(ctx: &Ctx) -> Vec<Line<'static>> {
     };
     let expected = if st.parameter_count > 0 { st.parameter_count.to_string() } else { "--".into() };
     let view = if session.param_changed_only { "CHANGED" } else { "ALL" };
+    let n_changed = st.parameters.values().filter(|p| p.is_changed()).count();
+    let defaults = defaults_label(ctx);
 
     let mut lines = vec![
         Ln::new()
@@ -206,6 +208,8 @@ pub fn parameters(ctx: &Ctx) -> Vec<Line<'static>> {
             .spans(status.0)
             .raw(format!("    Received: {}/{expected}    View: ", st.parameters.len()))
             .bold(view)
+            .raw(format!("  ({n_changed} changed, v = toggle)    Defaults: "))
+            .dim(defaults.clone())
             .line(),
     ];
     match &st.parameter_set_pending {
@@ -236,16 +240,22 @@ pub fn parameters(ctx: &Ctx) -> Vec<Line<'static>> {
     } else {
         let start = (cursor / page_size) * page_size;
         let name_w = 34usize;
-        let mean_room = ctx.width.saturating_sub(4 + name_w + 1 + 12 + 1 + 8 + 9);
+        // Room left for the meaning column after name, value, type and the
+        // status column (`CHANGED` plus the default it differs from).
+        let status_w = 22usize;
+        let mean_room = ctx.width.saturating_sub(4 + name_w + 1 + 12 + 1 + 8 + status_w);
         for (i, p) in visible.iter().enumerate().skip(start).take(page_size) {
             let selected = i == cursor;
             let base = if selected { selected_style() } else { Style::new() };
             let status = if p.pending {
                 Ln::new().fg(" PENDING", YELLOW)
             } else {
-                match p.changed_from_default() {
-                    Some(true) => Ln::new().fg(" CHANGED", YELLOW),
-                    None if p.changed_from_startup() => Ln::new().fg(" CHANGED*", YELLOW),
+                match (p.changed_from_default(), p.default_value) {
+                    (Some(true), Some(d)) => {
+                        let d: String = params::fmt_g(d, 6).chars().take(12).collect();
+                        Ln::new().fg(" CHANGED", YELLOW).dim(format!(" def {d}"))
+                    }
+                    (None, _) if p.changed_from_startup() => Ln::new().fg(" CHANGED*", YELLOW),
                     _ => Ln::new(),
                 }
             };
@@ -281,13 +291,25 @@ pub fn parameters(ctx: &Ctx) -> Vec<Line<'static>> {
     }
     if session.param_changed_only {
         lines.push(blank());
-        if ctx.app.settings.param_defaults_file.is_some() {
-            lines.push(Ln::new().dim(" CHANGED = different from the firmware's default values.").line());
-        } else {
-            lines.push(Ln::new().dim(" * CHANGED = different from the value first loaded by this console.").line());
-        }
+        lines.push(
+            Ln::new()
+                .dim(format!(" CHANGED = differs from the {defaults} default;  * = no default known, differs from the value first loaded."))
+                .line(),
+        );
     }
     lines
+}
+
+/// Where the "changed from default" values come from.
+fn defaults_label(ctx: &Ctx) -> String {
+    let meta = &ctx.app.meta;
+    match &ctx.app.settings.param_defaults_file {
+        Some(path) if meta.source == *path => {
+            std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone())
+        }
+        _ if meta.version.is_empty() => "bundled PX4".into(),
+        _ => format!("bundled PX4 {}", meta.version),
+    }
 }
 
 fn config_type_name(t: u8) -> String {

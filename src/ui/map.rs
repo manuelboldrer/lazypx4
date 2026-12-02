@@ -422,6 +422,9 @@ pub struct FleetPin {
     pub label: char,
     pub style: Style,
     pub home: Option<(f64, f64)>,
+    /// The flown path (lat, lon), oldest first; drawn under everything.
+    pub trail: Vec<(f64, f64)>,
+    pub trail_color: Color,
 }
 
 /// The fleet view's map: every vehicle (arrow + label) and its home `H`,
@@ -471,6 +474,18 @@ pub fn fleet_map(
             }
         }
     }
+    for p in pins {
+        let style = Style::new().fg(p.trail_color);
+        let pts: Vec<(f64, f64)> = p.trail.iter().filter_map(|&(la, lo)| geo::to_local(la, lo, origin)).collect();
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let steps = ((b.0 - a.0).hypot(b.1 - a.1) / cell_size).clamp(1.0, 400.0) as usize;
+            for i in 0..=steps {
+                let f = i as f64 / steps as f64;
+                grid.put(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f, '·', style, Layer::Trail, &[Layer::Empty, Layer::Trail]);
+            }
+        }
+    }
     for (i, &(n, e)) in waypoints.iter().enumerate() {
         let digit = char::from_digit(((i + 1) % 10) as u32, 10).unwrap();
         grid.marker(n, e, digit, Style::new().fg(MAUVE).add_modifier(Modifier::BOLD));
@@ -513,7 +528,7 @@ fn wrap_keys(keys: &[&str], width: usize, sep: &str) -> Vec<String> {
 const MAP_KEYS: &[&str] = &[
     "[g] goto", "[W] wp queue", "[C] coverage", "[x] jog", "[o] load kml",
     "[O] upload fence", "[+]/[-] zoom", "[arrows] pan", "[u] follow", "[0] reset", "[f] fit kml", "[t] trail", "[c] clear",
-    "[v] plan/3D/chase", "[V] tilt", "[<]/[>] rotate", "[i] sat", "[I] sat on/off", "[n] back", "ESC panels",
+    "[v] plan/3D/chase", "[V] tilt", "[<]/[>] rotate", "[i] sat", "[I] sat on/off", "[p] export path", "[n] back", "ESC panels",
 ];
 
 /// 1-2-5 spacing for the 3D ground grid: about two lines per half-range.
@@ -1166,7 +1181,7 @@ mod tests {
 
     #[test]
     fn fleet_map_draws_every_vehicle_and_home() {
-        let pin = |lat: f64, label, home| FleetPin { lat, lon: 11.0, yaw: 0.0, label, style: Style::new(), home };
+        let pin = |lat: f64, label, home| FleetPin { lat, lon: 11.0, yaw: 0.0, label, style: Style::new(), home, trail: Vec::new(), trail_color: Color::Reset };
         // ~110 m apart North-South, the second with its home beside it.
         let pins = [pin(46.0, '1', None), pin(46.001, '2', Some((46.0005, 11.0)))];
         let (lines, range, _) = fleet_map(60, 20, &pins, None, 1.0, None);
@@ -1179,7 +1194,7 @@ mod tests {
 
     #[test]
     fn fleet_map_draws_the_kml_overlay() {
-        let pins = [FleetPin { lat: 46.0, lon: 11.0, yaw: 0.0, label: 'a', style: Style::new(), home: None }];
+        let pins = [FleetPin { lat: 46.0, lon: 11.0, yaw: 0.0, label: 'a', style: Style::new(), home: None, trail: Vec::new(), trail_color: Color::Reset }];
         let wp = |lat: f64, lon: f64| geo::Waypoint { lat, lon, alt: 0.0, name: String::new() };
         let kml = geo::Kml {
             // ~200 m North of the vehicle: framed. ~50 km away: ignored.

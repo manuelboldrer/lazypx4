@@ -90,6 +90,8 @@ fn dispatch(st: &mut State, link: &Link, src_sys: u8, src_comp: u8, msg: &MavMes
             st.global_lon = d.lon as f64 / 1e7;
             st.global_alt = d.alt as f64 / 1000.0;
             st.global_pos_valid = true;
+            let (lat, lon, alt) = (st.global_lat, st.global_lon, st.global_alt);
+            st.track_push(lat, lon, alt);
         }
         M::LOCAL_POSITION_NED(d) => {
             local_position(st, d.x, d.y, d.z, d.vx, d.vy, d.vz);

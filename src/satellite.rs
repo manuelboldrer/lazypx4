@@ -135,7 +135,7 @@ pub fn start(shared: &Shared, map_dir: &str) -> bool {
 
 /// Square EPSG:3857 box around the (Mercator) points, padded and at least
 /// MAP_IMAGE_MIN_SPAN_M wide, and its span.
-fn frame(pts: &[(f64, f64)]) -> ([f64; 4], f64) {
+pub(crate) fn frame(pts: &[(f64, f64)]) -> ([f64; 4], f64) {
     let (min_x, max_x) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
     let (min_y, max_y) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
     let (cx, cy) = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
@@ -144,9 +144,8 @@ fn frame(pts: &[(f64, f64)]) -> ([f64; 4], f64) {
     ([cx - half, cy - half, cx + half, cy + half], span)
 }
 
-/// One MAP_IMAGE_SIZE x MAP_IMAGE_SIZE PNG export of the box.
-fn fetch([bx0, by0, bx1, by1]: [f64; 4]) -> Result<Vec<u8>, String> {
-    let size = MAP_IMAGE_SIZE;
+/// One size x size PNG export of the box.
+pub(crate) fn fetch([bx0, by0, bx1, by1]: [f64; 4], size: u32) -> Result<Vec<u8>, String> {
     let url = format!(
         "https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/export?\
          bbox={bx0:.2},{by0:.2},{bx1:.2},{by1:.2}&bboxSR=3857&imageSR=3857&size={size},{size}\
@@ -176,7 +175,7 @@ pub fn fetch_around(points: &[(f64, f64)], map_dir: &str) -> Result<(String, Sat
     std::fs::create_dir_all(map_dir).map_err(|e| e.to_string())?;
     let pts: Vec<(f64, f64)> = points.iter().map(|&(la, lo)| web_mercator(la, lo)).collect();
     let (bbox, _) = frame(&pts);
-    let data = fetch(bbox)?;
+    let data = fetch(bbox, MAP_IMAGE_SIZE)?;
     let img = image::load_from_memory(&data).map_err(|e| format!("bad image: {e}"))?.to_rgb8();
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
     let path = Path::new(map_dir).join(format!("px4_fleet_map_{stamp}.png"));
@@ -200,7 +199,7 @@ fn download(shared: &Shared, map_dir: &str, robot: (f64, f64), home: (f64, f64),
     let [bx0, by0, bx1, by1] = bbox;
     let size = MAP_IMAGE_SIZE;
     state::lock(shared).map_download_status = "DOWNLOADING".into();
-    let data = fetch(bbox)?;
+    let data = fetch(bbox, MAP_IMAGE_SIZE)?;
 
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
     let base = Path::new(map_dir).join(format!("px4_map_{stamp}"));
@@ -252,13 +251,13 @@ fn download(shared: &Shared, map_dir: &str, robot: (f64, f64), home: (f64, f64),
 // Minimal raster drawing: thick lines, rings, 8x8 bitmap text.
 // ---------------------------------------------------------------------------
 
-fn plot(img: &mut RgbImage, x: i64, y: i64, c: Rgb<u8>) {
+pub(crate) fn plot(img: &mut RgbImage, x: i64, y: i64, c: Rgb<u8>) {
     if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
         img.put_pixel(x as u32, y as u32, c);
     }
 }
 
-fn line(img: &mut RgbImage, (x0, y0): (f64, f64), (x1, y1): (f64, f64), c: Rgb<u8>, width: i64) {
+pub(crate) fn line(img: &mut RgbImage, (x0, y0): (f64, f64), (x1, y1): (f64, f64), c: Rgb<u8>, width: i64) {
     let steps = ((x1 - x0).abs().max((y1 - y0).abs()).ceil() as i64).max(1);
     let r = width / 2;
     for i in 0..=steps {
@@ -272,7 +271,7 @@ fn line(img: &mut RgbImage, (x0, y0): (f64, f64), (x1, y1): (f64, f64), c: Rgb<u
     }
 }
 
-fn ring(img: &mut RgbImage, (cx, cy): (f64, f64), radius: f64, c: Rgb<u8>, width: f64) {
+pub(crate) fn ring(img: &mut RgbImage, (cx, cy): (f64, f64), radius: f64, c: Rgb<u8>, width: f64) {
     let n = (radius * 8.0).max(24.0) as i64;
     for i in 0..n {
         let a = i as f64 / n as f64 * 2.0 * PI;
@@ -286,7 +285,13 @@ fn ring(img: &mut RgbImage, (cx, cy): (f64, f64), radius: f64, c: Rgb<u8>, width
 
 /// 8x8 bitmap text (ASCII), drawn with a 1 px dark outline for contrast.
 fn text(img: &mut RgbImage, x: f64, y: f64, s: &str, c: Rgb<u8>) {
+    text_scaled(img, x, y, s, c, 1);
+}
+
+/// [`text`] with each glyph pixel drawn as a k x k block (big images).
+pub(crate) fn text_scaled(img: &mut RgbImage, x: f64, y: f64, s: &str, c: Rgb<u8>, k: i64) {
     use font8x8::UnicodeFonts;
+    let k = k.max(1);
     let (x0, y0) = (x.round() as i64, y.round() as i64);
     for pass in [Rgb([0, 0, 0]), c] {
         let outline = pass == Rgb([0, 0, 0]);
@@ -295,13 +300,15 @@ fn text(img: &mut RgbImage, x: f64, y: f64, s: &str, c: Rgb<u8>) {
             for (row, bits) in glyph.iter().enumerate() {
                 for col in 0..8 {
                     if bits >> col & 1 == 1 {
-                        let (px, py) = (x0 + i as i64 * 8 + col, y0 + row as i64);
-                        if outline {
-                            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                                plot(img, px + dx, py + dy, pass);
+                        for (sx, sy) in (0..k).flat_map(|a| (0..k).map(move |b| (a, b))) {
+                            let (px, py) = (x0 + (i as i64 * 8 + col) * k + sx, y0 + row as i64 * k + sy);
+                            if outline {
+                                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                                    plot(img, px + dx, py + dy, pass);
+                                }
+                            } else {
+                                plot(img, px, py, pass);
                             }
-                        } else {
-                            plot(img, px, py, pass);
                         }
                     }
                 }

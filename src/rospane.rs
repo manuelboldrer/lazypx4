@@ -1,11 +1,13 @@
 //! [w] ROS: `/rosout` with a filter, one-key std_msgs publishes and std_srvs
-//! calls, and a browser of the topics / services in the graph. Used by the
+//! calls, a browser of the topics / services in the graph, and a live echo
+//! of any topic (`e`). Used by the
 //! full UI and by the fleet view (which sends a relative name to every
 //! marked vehicle, under its `uav_<sys>` namespace).
 //!
 //! The ROS side is one node on its own thread ([`spawn`], behind the `ros`
-//! cargo feature): it collects `/rosout`, polls the topic graph and runs
-//! the publish / call requests the pane queues. Messages are built as JSON
+//! cargo feature): it collects `/rosout`, polls the topic graph, runs
+//! the publish / call requests the pane queues and holds the one echo
+//! subscription. Messages are built as JSON
 //! and sent through r2r's untyped publishers / clients, so any type the
 //! build generated bindings for works - the short names (`bool`,
 //! `trigger`, ...) just cover the standard ones.
@@ -32,6 +34,10 @@ pub const CALL_TIMEOUT_S: f64 = 5.0;
 /// A fresh publisher waits this long for its subscribers to be discovered
 /// before the one-shot message goes out anyway.
 pub const DISCOVERY_WAIT_S: f64 = 1.5;
+/// Echo rate is measured over this window.
+const ECHO_RATE_WINDOW_S: f64 = 5.0;
+/// Array items shown before the rest is summarised.
+const ECHO_MAX_ITEMS: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Config: [[ros.action]]
@@ -299,6 +305,116 @@ pub struct ConsoleState {
     next_seq: u64,
     /// (name, type) of every topic in the graph, sorted.
     pub topics: Vec<(String, String)>,
+    /// The topic the pane wants echoed: (name, type); the node subscribes
+    /// to it (and drops the previous one) when it changes.
+    pub echo_want: Option<(String, String)>,
+    pub echo: EchoState,
+}
+
+/// What the echo subscription has seen.
+#[derive(Debug, Default)]
+pub struct EchoState {
+    /// (name, type) this is for.
+    pub key: Option<(String, String)>,
+    pub count: u64,
+    pub last: Option<serde_json::Value>,
+    /// Local arrival times inside the rate window.
+    pub arrivals: VecDeque<f64>,
+    pub error: String,
+}
+
+impl EchoState {
+    pub fn push(&mut self, msg: serde_json::Value) {
+        let t = now();
+        self.count += 1;
+        self.last = Some(msg);
+        self.arrivals.push_back(t);
+        while self.arrivals.front().is_some_and(|a| t - a > ECHO_RATE_WINDOW_S) || self.arrivals.len() > 5000 {
+            self.arrivals.pop_front();
+        }
+    }
+
+    /// Messages / s over the window, None until there are two.
+    pub fn rate(&self) -> Option<f64> {
+        let t = now();
+        let recent: Vec<f64> = self.arrivals.iter().copied().filter(|a| t - a <= ECHO_RATE_WINDOW_S).collect();
+        match (recent.first(), recent.last()) {
+            (Some(a), Some(b)) if recent.len() >= 2 && b > a => Some((recent.len() - 1) as f64 / (b - a)),
+            _ => None,
+        }
+    }
+
+    pub fn age(&self) -> Option<f64> {
+        self.arrivals.back().map(|a| now() - a)
+    }
+}
+
+/// A message as `ros2 topic echo` prints it: `key: value`, nested objects
+/// indented, scalar arrays inline, long arrays cut to [`ECHO_MAX_ITEMS`].
+pub fn echo_lines(v: &serde_json::Value) -> Vec<(usize, String, String)> {
+    let mut out = Vec::new();
+    match v {
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => echo_walk(v, 0, &mut out),
+        other => out.push((0, String::new(), scalar_text(other))),
+    }
+    out
+}
+
+fn scalar_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) if s.is_empty() || s.trim() != s || s.contains('\n') => format!("{s:?}"),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => "null".into(),
+        other => other.to_string(),
+    }
+}
+
+fn is_scalar(v: &serde_json::Value) -> bool {
+    !matches!(v, serde_json::Value::Object(_) | serde_json::Value::Array(_))
+}
+
+/// Scalar arrays inline: `[1, 2, 3]`, or the first items + how many.
+fn inline_array(items: &[serde_json::Value]) -> String {
+    let shown: Vec<String> = items.iter().take(ECHO_MAX_ITEMS).map(scalar_text).collect();
+    if items.len() > ECHO_MAX_ITEMS {
+        format!("[{}, … ({} items)]", shown.join(", "), items.len())
+    } else {
+        format!("[{}]", shown.join(", "))
+    }
+}
+
+/// (indent, key, value) rows; a key with an empty value opens a block.
+fn echo_walk(v: &serde_json::Value, indent: usize, out: &mut Vec<(usize, String, String)>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            for (k, val) in o.iter().filter(|(k, _)| k.as_str() != "structure_needs_at_least_one_member") {
+                match val {
+                    serde_json::Value::Array(a) if a.iter().all(is_scalar) => out.push((indent, format!("{k}:"), inline_array(a))),
+                    serde_json::Value::Object(m) if m.is_empty() => out.push((indent, format!("{k}:"), "{}".into())),
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                        out.push((indent, format!("{k}:"), String::new()));
+                        echo_walk(val, indent + 1, out);
+                    }
+                    s => out.push((indent, format!("{k}:"), scalar_text(s))),
+                }
+            }
+        }
+        serde_json::Value::Array(a) if a.iter().all(is_scalar) => out.push((indent, String::new(), inline_array(a))),
+        serde_json::Value::Array(a) => {
+            for item in a.iter().take(ECHO_MAX_ITEMS) {
+                if is_scalar(item) {
+                    out.push((indent, "-".into(), scalar_text(item)));
+                } else {
+                    out.push((indent, "-".into(), String::new()));
+                    echo_walk(item, indent + 1, out);
+                }
+            }
+            if a.len() > ECHO_MAX_ITEMS {
+                out.push((indent, String::new(), format!("… ({} items)", a.len())));
+            }
+        }
+        s => out.push((indent, String::new(), scalar_text(s))),
+    }
 }
 
 impl ConsoleState {
@@ -392,6 +508,8 @@ pub struct GraphEntry {
 pub struct Browser {
     pub cursor: usize,
     pub all_types: bool,
+    /// Opened with `e`: topics only, ENTER echoes.
+    pub topics_only: bool,
     pub filter: String,
     services: Vec<(String, String)>,
     loading: bool,
@@ -428,6 +546,18 @@ fn fetch_services(script: String) -> ServiceList {
         });
     });
     rx
+}
+
+/// The echo view: one topic's latest message, live.
+pub struct EchoView {
+    pub topic: String,
+    pub ty: String,
+    /// Frozen copy while paused.
+    paused: Option<Option<serde_json::Value>>,
+    /// First message row shown.
+    scroll: usize,
+    /// `e` / ESC goes back to the topic list it came from.
+    from_browser: bool,
 }
 
 /// One word of the `/rosout` filter: `word` includes, `!word` excludes.
@@ -474,6 +604,7 @@ pub struct RosPane {
     /// Local errors (bad input) until the next key.
     note: Option<(bool, String)>,
     pub browser: Option<Browser>,
+    pub echo: Option<EchoView>,
     confirm_default: bool,
     /// For `ros2 service list` (the [record] ros_setup).
     ros_setup: String,
@@ -509,6 +640,7 @@ impl RosPane {
             prompt: None,
             note: None,
             browser: None,
+            echo: None,
             confirm_default,
             ros_setup: ros_setup.to_string(),
             page: std::cell::Cell::new(10),
@@ -524,10 +656,38 @@ impl RosPane {
 
     /// Footer for the key bar.
     pub fn footer(&self) -> &'static str {
-        match (&self.prompt, &self.browser) {
-            (Some(_), _) => "ENTER submit · ESC cancel",
-            (None, Some(_)) => "j/k select · ENTER add as action · [a] all types · / filter · [r] refresh · [l]/ESC back",
-            _ => "[ ] action · ENTER send · t/f true/false · [p] publish · [s] call · [l] graph · / filter · [L] level · [v] ns · [c] clear",
+        match (&self.prompt, &self.echo, &self.browser) {
+            (Some(_), _, _) => "ENTER submit · ESC cancel",
+            (None, Some(_), _) => "j/k scroll · [p] pause · [e]/ESC back",
+            (None, None, Some(b)) if b.topics_only => "j/k select · ENTER echo · / filter · [e]/ESC back",
+            (None, None, Some(_)) => "j/k select · ENTER add as action · [e] echo · [a] all types · / filter · [r] refresh · [l]/ESC back",
+            _ => "[ ] action · ENTER send · t/f true/false · [p] publish · [s] call · [e] echo topic · [l] graph · / filter · [L] level · [v] ns · [c] clear",
+        }
+    }
+
+    /// The topic list, the graph or an echo is up (ESC is the pane's).
+    pub fn in_subview(&self) -> bool {
+        self.browser.is_some() || self.echo.is_some()
+    }
+
+    fn start_echo(&mut self, topic: String, ty: String, from_browser: bool, console: &Console) {
+        {
+            let mut c = lock(console);
+            c.echo = EchoState::default();
+            c.echo_want = Some((topic.clone(), ty.clone()));
+            if !c.available {
+                c.echo.error = if c.error.is_empty() { "the ROS 2 node is not up yet".into() } else { c.error.clone() };
+            }
+        }
+        self.echo = Some(EchoView { topic, ty, paused: None, scroll: 0, from_browser });
+    }
+
+    fn stop_echo(&mut self, console: &Console) {
+        lock(console).echo_want = None;
+        if let Some(e) = self.echo.take()
+            && !e.from_browser
+        {
+            self.browser = None;
         }
     }
 
@@ -599,10 +759,11 @@ impl RosPane {
         script + "exec timeout 15 ros2 service list -t"
     }
 
-    fn open_browser(&mut self) {
+    fn open_browser(&mut self, topics_only: bool) {
         self.browser = Some(Browser {
             cursor: 0,
-            all_types: false,
+            all_types: topics_only,
+            topics_only,
             filter: String::new(),
             services: Vec::new(),
             loading: true,
@@ -617,12 +778,14 @@ impl RosPane {
         let Some(b) = &self.browser else { return Vec::new() };
         let topics = lock(console).topics.clone();
         let filter = b.filter.to_lowercase();
+        let services: &[(String, String)] = if b.topics_only { &[] } else { &b.services };
         topics
             .into_iter()
             .map(|(name, ty)| GraphEntry { service: false, name, ty })
-            .chain(b.services.iter().map(|(name, ty)| GraphEntry { service: true, name: name.clone(), ty: ty.clone() }))
+            .chain(services.iter().map(|(name, ty)| GraphEntry { service: true, name: name.clone(), ty: ty.clone() }))
             .filter(|e| b.all_types || is_standard(&e.ty))
-            .filter(|e| !e.name.starts_with("/rosout") && !e.name.ends_with("/describe_parameters") && !e.name.contains("/_action/"))
+            .filter(|e| b.topics_only || (!e.name.starts_with("/rosout") && !e.name.ends_with("/describe_parameters")))
+            .filter(|e| !e.name.contains("/_action/"))
             .filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter) || e.ty.to_lowercase().contains(&filter))
             .collect()
     }
@@ -813,6 +976,9 @@ impl RosPane {
             return true;
         }
 
+        if self.echo.is_some() {
+            return self.echo_key(key, console);
+        }
         if self.browser.is_some() {
             return self.browser_key(key, console, targets);
         }
@@ -842,7 +1008,8 @@ impl RosPane {
             },
             "p" => self.prompt = Some(Prompt::Line { service: false, text: String::new() }),
             "s" => self.prompt = Some(Prompt::Line { service: true, text: String::new() }),
-            "l" => self.open_browser(),
+            "l" => self.open_browser(false),
+            "e" => self.open_browser(true),
             "/" => self.prompt = Some(Prompt::Filter),
             "L" => {
                 let i = LEVELS.iter().position(|(l, _)| *l == self.min_level).unwrap_or(1);
@@ -880,23 +1047,35 @@ impl RosPane {
         let Some(b) = self.browser.as_mut() else { return false };
         let n = entries.len();
         match key {
-            "l" | "ESC" => self.browser = None,
+            "ESC" => self.browser = None,
+            "l" if !b.topics_only => self.browser = None,
+            "e" if b.topics_only => self.browser = None,
             "UP" => b.cursor = b.cursor.saturating_sub(1),
             "DOWN" => b.cursor = (b.cursor + 1).min(n.saturating_sub(1)),
             "PGUP" => b.cursor = b.cursor.saturating_sub(page),
             "PGDN" => b.cursor = (b.cursor + page).min(n.saturating_sub(1)),
             "HOME" => b.cursor = 0,
             "END" => b.cursor = n.saturating_sub(1),
-            "a" => {
+            "a" if !b.topics_only => {
                 b.all_types = !b.all_types;
                 b.cursor = 0;
             }
-            "r" if !b.loading => {
+            "r" if !b.loading && !b.topics_only => {
                 b.loading = true;
                 b.error.clear();
                 b.rx = Some(fetch_services(script));
             }
             "/" => self.prompt = Some(Prompt::Filter),
+            "e" | "ENTER" if key == "e" || b.topics_only => {
+                let Some(e) = entries.get(b.cursor.min(n.saturating_sub(1))).cloned() else { return true };
+                if e.service {
+                    self.note = Some((false, "e echoes a topic - this is a service (ENTER adds it as an action)".into()));
+                } else if e.ty.is_empty() {
+                    self.note = Some((false, format!("{}: no type in the graph yet", e.name)));
+                } else {
+                    self.start_echo(e.name, e.ty, true, console);
+                }
+            }
             "ENTER" => {
                 let Some(e) = entries.get(b.cursor.min(n.saturating_sub(1))).cloned() else { return true };
                 // Under a target's namespace -> relative, so it follows the
@@ -921,6 +1100,74 @@ impl RosPane {
             _ => return false,
         }
         true
+    }
+
+    fn echo_key(&mut self, key: &str, console: &Console) -> bool {
+        let page = self.page.get().max(1);
+        let Some(e) = self.echo.as_mut() else { return false };
+        match key {
+            "e" | "ESC" => self.stop_echo(console),
+            "p" => {
+                e.paused = match e.paused {
+                    Some(_) => None,
+                    None => Some(lock(console).echo.last.clone()),
+                }
+            }
+            "UP" => e.scroll = e.scroll.saturating_sub(1),
+            "DOWN" => e.scroll += 1,
+            "PGUP" => e.scroll = e.scroll.saturating_sub(page),
+            "PGDN" => e.scroll += page,
+            "HOME" => e.scroll = 0,
+            _ => return false,
+        }
+        true
+    }
+
+    fn draw_echo(&self, e: &EchoView, c: &ConsoleState, width: usize, rows: usize, lines: &mut Vec<Line<'static>>) {
+        let st = &c.echo;
+        let mine = st.key.as_ref().is_some_and(|(n, t)| *n == e.topic && *t == e.ty);
+        let mut note = format!("{} · {}", e.topic, short_type(&e.ty));
+        if mine {
+            note += &format!(" · {} msgs", st.count);
+            if let Some(hz) = st.rate().filter(|_| st.age().is_some_and(|a| a < ECHO_RATE_WINDOW_S)) {
+                note += &format!(" · {hz:.1} Hz");
+            }
+            if let Some(age) = st.age() {
+                note += &format!(" · last {age:.1}s ago");
+            }
+        }
+        if e.paused.is_some() {
+            note += " · PAUSED ([p] resume)";
+        }
+        lines.push(section("ECHO", &clip(&note, width.saturating_sub(12))));
+        if !st.error.is_empty() {
+            lines.push(Ln::new().raw("   ").fg(clip(&st.error, width.saturating_sub(4)), RED).line());
+            return;
+        }
+        let msg = match &e.paused {
+            Some(frozen) => frozen.as_ref(),
+            None => st.last.as_ref().filter(|_| mine),
+        };
+        let Some(msg) = msg else {
+            lines.push(dim_line(if mine { "subscribed - waiting for a message..." } else { "subscribing..." }));
+            return;
+        };
+        let rows_all = echo_lines(msg);
+        let rows = rows.saturating_sub(1).max(1);
+        let start = e.scroll.min(rows_all.len().saturating_sub(rows));
+        for (indent, k, v) in rows_all.iter().skip(start).take(rows) {
+            let pad = "  ".repeat(*indent + 1);
+            let mut l = Ln::new().raw(" ").raw(pad.clone()).fg(k.clone(), CYAN);
+            if !v.is_empty() {
+                let used = 1 + pad.chars().count() + k.chars().count() + 1;
+                l = l.raw(if k.is_empty() { "" } else { " " }).raw(clip(v, width.saturating_sub(used)));
+            }
+            lines.push(l.line());
+        }
+        if rows_all.len() > rows {
+            let end = (start + rows).min(rows_all.len());
+            lines.push(dim_line(format!("rows {}-{} of {} (j/k, PGUP/PGDN)", start + 1, end, rows_all.len())));
+        }
     }
 
     /// The whole pane, `height` rows.
@@ -1005,7 +1252,10 @@ impl RosPane {
         let rows = height.saturating_sub(lines.len() + 1 + prompt_rows).max(1);
         self.page.set(rows);
 
-        if let Some(b) = &self.browser {
+        if let Some(e) = &self.echo {
+            self.draw_echo(e, &c, width, rows, &mut lines);
+            drop(c);
+        } else if let Some(b) = &self.browser {
             drop(c);
             self.draw_browser(b, console, width, rows, &mut lines);
         } else {
@@ -1082,14 +1332,18 @@ impl RosPane {
 
     fn draw_browser(&self, b: &Browser, console: &Console, width: usize, rows: usize, lines: &mut Vec<Line<'static>>) {
         let entries = self.graph_entries(console);
-        let mut note = format!("{} shown · {}", entries.len(), if b.all_types { "all types" } else { "std_msgs / std_srvs only ([a] all)" });
+        let mut note = if b.topics_only {
+            format!("{} topics · ENTER echoes", entries.len())
+        } else {
+            format!("{} shown · {}", entries.len(), if b.all_types { "all types" } else { "std_msgs / std_srvs only ([a] all)" })
+        };
         if !b.filter.is_empty() {
             note += &format!(" · filter \"{}\"", b.filter);
         }
         if b.loading {
             note += " · ros2 service list...";
         }
-        lines.push(section("GRAPH", &clip(&note, width.saturating_sub(12))));
+        lines.push(section(if b.topics_only { "TOPICS" } else { "GRAPH" }, &clip(&note, width.saturating_sub(12))));
         if !b.error.is_empty() {
             lines.push(Ln::new().raw("   ").fg(clip(&format!("services: {}", b.error), width.saturating_sub(4)), RED).line());
         }
@@ -1156,7 +1410,7 @@ mod imp {
     use r2r::QosProfile;
     use r2r::rcl_interfaces::msg::Log;
 
-    use super::{CALL_TIMEOUT_S, Console, DISCOVERY_WAIT_S, LogLine, Request, guess_service_type, response_text, to_json};
+    use super::{CALL_TIMEOUT_S, Console, DISCOVERY_WAIT_S, EchoState, LogLine, Request, guess_service_type, response_text, to_json};
     use crate::host::lock;
     use crate::state::now;
 
@@ -1224,6 +1478,8 @@ mod imp {
         let mut deferred: Vec<Deferred> = Vec::new();
         let mut calls: Vec<Call> = Vec::new();
         let mut next_graph = 0.0;
+        // The echo subscription: (name, type) and the handle that drops it.
+        let mut echo: Option<((String, String), AbortHandle)> = None;
 
         while !shutdown.load(Ordering::Relaxed) {
             node.spin_once(Duration::from_millis(50));
@@ -1236,6 +1492,25 @@ mod imp {
                     let mut topics: Vec<(String, String)> = map.into_iter().map(|(n, ts)| (n, ts.first().cloned().unwrap_or_default())).collect();
                     topics.sort();
                     lock(console).topics = topics;
+                }
+            }
+
+            let want = lock(console).echo_want.clone();
+            if want.as_ref() != echo.as_ref().map(|(k, _)| k) {
+                // Aborting drops the stream; r2r then drops the subscription.
+                if let Some((_, abort)) = echo.take() {
+                    abort.abort();
+                }
+                if let Some(key) = want {
+                    match start_echo(&mut node, &spawner, console, &key) {
+                        Ok(abort) => echo = Some((key, abort)),
+                        Err(e) => {
+                            let mut c = lock(console);
+                            c.echo = EchoState { key: Some(key.clone()), error: format!("echo {}: {e}", key.0), ..Default::default() };
+                            // Do not retry every spin.
+                            c.echo_want = None;
+                        }
+                    }
                 }
             }
 
@@ -1275,6 +1550,31 @@ mod imp {
             });
         }
         Ok(())
+    }
+
+    /// Subscribe to `key` (best effort + volatile: matches any publisher).
+    fn start_echo(node: &mut r2r::Node, spawner: &futures::executor::LocalSpawner, console: &Console, key: &(String, String)) -> Result<AbortHandle, String> {
+        let stream = node.subscribe_untyped(&key.0, &key.1, QosProfile::default().best_effort().keep_last(10)).map_err(|e| format!("{}: {e}", key.1))?;
+        {
+            let mut c = lock(console);
+            c.echo = EchoState { key: Some(key.clone()), ..Default::default() };
+        }
+        let (abort, reg) = AbortHandle::new_pair();
+        let console = console.clone();
+        let fut = stream.for_each(move |m| {
+            let mut c = lock(&console);
+            match m {
+                Ok(v) => c.echo.push(v),
+                Err(e) => c.echo.error = format!("decode: {e}"),
+            }
+            futures::future::ready(())
+        });
+        spawner
+            .spawn_local(async move {
+                let _ = Abortable::new(fut, reg).await;
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(abort)
     }
 
     fn report_publish(console: &Console, p: &r2r::PublisherUntyped, name: &str, json: &serde_json::Value) {
@@ -1447,6 +1747,25 @@ mod tests {
         assert_eq!(names, vec!["/uav_1/enable", "/uav_2/enable"]);
         let abs = Action { path: "/enable".into(), ..rel };
         assert_eq!(pane.requests_for(&abs, "true", &targets).len(), 1);
+    }
+
+    #[test]
+    fn echo_reads_like_ros2_topic_echo() {
+        let v = serde_json::json!({
+            "header": {"stamp": {"sec": 1, "nanosec": 2}, "frame_id": "map"},
+            "data": (0..40).collect::<Vec<i32>>(),
+            "poses": [{"x": 1}, {"x": 2}],
+            "empty": "",
+        });
+        let rows = echo_lines(&v);
+        let find = |k: &str| rows.iter().find(|r| r.1 == k).cloned().unwrap();
+        assert_eq!(find("header:"), (0, "header:".into(), String::new()));
+        assert_eq!(find("sec:"), (2, "sec:".into(), "1".into()));
+        assert_eq!(find("frame_id:"), (1, "frame_id:".into(), "map".into()));
+        assert!(find("data:").2.ends_with("… (40 items)]"));
+        assert_eq!(rows.iter().filter(|r| r.1 == "-").count(), 2);
+        assert_eq!(find("empty:").2, "\"\"");
+        assert_eq!(echo_lines(&serde_json::json!({"structure_needs_at_least_one_member": 0})), vec![]);
     }
 
     #[test]

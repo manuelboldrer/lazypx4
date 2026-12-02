@@ -20,6 +20,7 @@ mod lineedit;
 mod link;
 mod mav;
 mod parammeta;
+mod pathexport;
 mod picker;
 mod preflight;
 mod px4mode;

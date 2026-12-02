@@ -135,6 +135,10 @@ impl App {
                 drop(st);
                 crate::satellite::start(&self.shared, &self.settings.map_dir);
             }
+            "p" => {
+                drop(st);
+                crate::pathexport::start_mission(&self.shared, &self.settings.map_dir);
+            }
             "g" => {
                 drop(st);
                 self.open_goto_input();

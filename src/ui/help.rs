@@ -59,6 +59,7 @@ fn screen_keys(screen: Screen) -> (Keys, bool) {
             ("W / C", "fly KML waypoints / lawnmower coverage"),
             ("P", "publish position as NavSatFix"),
             ("i / I", "satellite snapshot (drawn under the map) / hide-show it"),
+            ("p", "export the flown path: satellite PNG + KML + JSON"),
             ("arrows", "pan"),
             ("+ / - / 0", "zoom in / out / reset"),
             ("u / f", "follow vehicle / fit to KML"),
@@ -70,7 +71,7 @@ fn screen_keys(screen: Screen) -> (Keys, bool) {
         Screen::ModeSelect => &[("↑↓ / j k", "select"), ("ENTER", "set mode"), ("r", "re-request modes"), ("/ n N", "search"), ("m", "back")],
         Screen::Parameters => &[
             ("ENTER", "edit the selected parameter"),
-            ("v", "all / changed only"),
+            ("v", "all / changed from default"),
             ("r", "reload from PX4"),
             ("s / l", "save to / load from a file"),
             ("D", "diff a saved file against the vehicle"),

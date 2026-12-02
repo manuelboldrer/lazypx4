@@ -97,13 +97,15 @@ cross-check. Flight keys work here too.
 | `M` | Upload the loaded `.plan` mission to PX4 (`:mode mission` flies it) |
 | `W` / `C` | Fly KML waypoints (`3`, `seq`, `rand 8`) / lawnmower coverage (`5 90`) |
 | `i` / `I` | Download a satellite snapshot (saved, and drawn under the map grid: full resolution on kitty / Ghostty / WezTerm, half-blocks elsewhere or with `LAZYPX4_GRAPHICS=off`) / hide-show it |
+| `p` | Export the flown path: a 2048 px satellite image framing the vehicle's recorded GPS track (one sample per metre, kept from start-up, not cleared by `c`), annotated with the path, start / end / home, the loaded KML / `.plan` overlay, a legend (length, duration, AMSL altitude range) and a scale bar. Saved to `--map-dir` as `px4_path_<time>.png` + `_raw.png`, a `.kml` (the 3D track at absolute altitude split at >30 s gaps, start / end / home placemarks with an info balloon, the overlay, the image as a hidden ground overlay) and a `.json` sidecar; the image also becomes the map background |
 | arrows, `+`/`-`, `0`, `u`, `f` | Pan, zoom, reset, follow vehicle, fit to KML |
 | `v`, `V`, `<`/`>` | Cycle plan / tilted 3D / 3D chase (behind the vehicle, follows it) view; tilt 30-45-60°; rotate the 3D camera 45°. In 3D the KML fence, waypoints, path, home and trail lie on a ground grid; the vehicle stands on a stalk over its ground shadow `×` |
 
 ### ROS (`w`)
 
 Needs a ROS 2 build (`install/install.sh --ros`). The pane has its own node,
-named `lazypx4_console_<pid>`, and three parts: actions, results and `/rosout`.
+named `lazypx4_console_<pid>`, and three parts: actions, results and `/rosout`
+(or the topic list / an echo in its place).
 
 | Key | |
 |-----|--|
@@ -115,6 +117,7 @@ named `lazypx4_console_<pid>`, and three parts: actions, results and `/rosout`.
 | `p` | Publish: `TOPIC [TYPE] VALUE`, e.g. `cmd/enable bool true`, `/speed float64 2.5`, `/note string hi`, `/ping empty`, `/x geometry_msgs/msg/Point {"x": 1}` (no type: taken from the graph) |
 | `s` | Call: `SERVICE [TYPE] [ARG]`, e.g. `start` (Trigger), `arm true` (SetBool), `/reset empty`, `/x pkg/srv/T {...}` |
 | `l` | Browse the topics / services in the graph (std_msgs / std_srvs; `a` all types); `ENTER` adds one as an action |
+| `e` | Echo a topic: lists every topic in the graph (`/` filters, `ENTER` echoes). Also `e` on a topic in the `l` browser. The echo shows the latest message like `ros2 topic echo` (long arrays cut to 16 items), the message count, rate and age; `j` / `k`, `PGUP` / `PGDN` scroll, `p` pauses, `e` goes back |
 | `x` | Remove a session action |
 
 Short types are `bool`, `int8` to `int64`, `uint8` to `uint64`, `float32`,
@@ -264,6 +267,7 @@ heartbeats to every vehicle the whole time.
 | `y` | Selected vehicle's preflight checklist (shown beside its events on wide terminals) |
 | `n` | Map of every vehicle with a GPS fix: heading arrow + sys id (red alert, cyan marked, green armed; selected reversed), homes `H`. `+` / `-` zoom, `0` fits them all again |
 | `i` / `I` | Satellite snapshot framing every vehicle, drawn under the map (saved to `--map-dir`) / hide-show it |
+| `p` / `t` | Export every vehicle's flown path overlaid on one satellite image + KML + JSON (`px4_fleet_path_<time>.*`, one colour and one KML folder per vehicle; same contents as the mission map's `p`) / show-hide those paths live on the fleet map, in the same colours |
 | `m` / `F` / `H` / `E` / `b` | Mode (`posctl`, `hold`, `mission`, ...) / offboard toggle / set home / EKF reset / reboot |
 | `g` / `x` | Goto (same syntax as the map) / keyboard jog on the targets. Relative goto and jog move each vehicle in its own body frame; a global goto `g lat lon alt` to several moves them as a formation (the group's centre goes there, each keeps its offset, altitude included); local `l` is single-vehicle only (each has its own origin) |
 | `:kml FILE` | Load a `.kml` or QGC `.plan`: drawn on the map, and copied to every vehicle for the commands below (`--kml` does the same at start-up) |
@@ -283,9 +287,13 @@ back. `l` also accepts MAVProxy-style `NAME VALUE`, NSH `param set NAME VALUE`
 and YAML `NAME: VALUE` files. It shows only the values that differ and, after
 `type YES`, sets them one at a time, checking each value PX4 echoes back.
 
-Parameter descriptions come from a bundled PX4 v1.17 `parameters.json`; pass
-`--param-defaults <build>/parameters.json` to match your firmware and enable
-the `CHANGED` view.
+`v` toggles the `CHANGED` view: only the parameters that differ from their
+default, each shown with that default (`def …`). The header counts them and
+says where the defaults come from. Parameter descriptions and defaults come
+from a bundled PX4 v1.17 `parameters.json`; pass
+`--param-defaults <build>/parameters.json` to match your firmware exactly.
+A parameter with no known default is marked `CHANGED*` when it differs from
+the value first loaded.
 
 ## Settings file
 

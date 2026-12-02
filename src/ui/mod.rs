@@ -355,7 +355,7 @@ fn build_screen(ctx: &Ctx, screen: Screen) -> (Vec<Line<'static>>, String) {
             let app = ctx.app;
             let targets = app.ros_targets();
             let lines = app.ros_pane.draw(&app.ros_console, &targets, ctx.width, ctx.height);
-            let footer = if app.ros_pane.typing() || app.ros_pane.browser.is_some() {
+            let footer = if app.ros_pane.typing() || app.ros_pane.in_subview() {
                 app.ros_pane.footer().to_string()
             } else {
                 format!("{} · [w] back", app.ros_pane.footer())
